@@ -1,0 +1,11 @@
+# Weekly re-sign of the client catalogue (deploy/resign-run.sh). Installed as
+# a user unit on the host that holds the catalogue key; see deploy/README.md.
+[Unit]
+Description=woodhouse-catalogue re-sign
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/run/current-system/sw/bin:/usr/bin:/bin
+ExecStart=%h/.local/lib/woodhouse-catalogue/resign-run.sh
+TimeoutStartSec=10m

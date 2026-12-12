@@ -1,0 +1,12 @@
+[Unit]
+Description=Weekly woodhouse-catalogue re-sign
+
+[Timer]
+# Signatures last 30 days (EXPIRES), so weekly runs leave three spare weeks
+# for a host that is down or a run that fails.
+OnCalendar=Mon *-*-* 05:00:00 UTC
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
