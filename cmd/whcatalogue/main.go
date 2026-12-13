@@ -425,6 +425,13 @@ func cmdVerify(args []string, out io.Writer) error {
 	}
 	fmt.Fprintln(out, "ok")
 	summary(out, x)
+	for _, c := range x.Clients {
+		for _, v := range c.Versions {
+			if err := v.Manifest.CheckSettingsForm(); err != nil {
+				fmt.Fprintf(out, "warning: %s %s: %v\n", c.ID, v.Version, err)
+			}
+		}
+	}
 	return nil
 }
 

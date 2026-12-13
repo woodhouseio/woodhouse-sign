@@ -140,6 +140,9 @@ func appendVersion(x *catalogue.Index, v catalogue.ClientVersion, allowGrowth bo
 	if x.IsRevoked(v.Image) {
 		return fmt.Errorf("%s is revoked in channel %s", v.Image, x.Channel)
 	}
+	if err := v.Manifest.CheckSettingsForm(); err != nil {
+		return fmt.Errorf("%s %s: %w", v.Manifest.ID, v.Version, err)
+	}
 	id := v.Manifest.ID
 	c := x.Find(id)
 	if c == nil {

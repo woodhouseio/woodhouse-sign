@@ -261,6 +261,58 @@ func TestAddSignVerifyPromote(t *testing.T) {
 	}
 }
 
+func TestAddRefusesUnsupportedSchema(t *testing.T) {
+	e := setup(t)
+	m := testManifest("none")
+	m.Config = json.RawMessage(`{"type":"object","properties":{"foo":{"type":"string","oneOf":[]}}}`)
+	lbl := labelOf(t, m)
+	push(t, e.host, "example/woodhouse-sonos", "1.0.0", map[string]string{"amd64": lbl, "arm64": lbl, "arm": lbl})
+	_, err := e.add(t, "beta", "1.0.0", false, e.keyPath)
+	want := "config_schema: /properties/foo/oneOf: not supported by the settings form"
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(e.repo, "channels")); err == nil {
+		t.Fatal("refused add wrote files")
+	}
+}
+
+func TestVerifyWarnsOnUnsupportedSchema(t *testing.T) {
+	e := setup(t)
+	good := testManifest("none")
+	lbl := labelOf(t, good)
+	push(t, e.host, "example/woodhouse-sonos", "1.0.0", map[string]string{"amd64": lbl, "arm64": lbl, "arm": lbl})
+	if _, err := e.add(t, "beta", "1.0.0", false, e.keyPath); err != nil {
+		t.Fatal(err)
+	}
+	idxPath := filepath.Join(e.repo, "channels", "beta", "index.json")
+	var out bytes.Buffer
+	if err := cmdVerify([]string{"-pub", e.pubPath, idxPath}, &out); err != nil || strings.Contains(out.String(), "warning") {
+		t.Fatalf("clean verify: %v %s", err, out.String())
+	}
+	// Re-sign an index whose manifest carries an unsupported schema: it must
+	// still verify, with a warning.
+	x, err := loadIndex(e.repo, "beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.Clients[0].Versions[0].Manifest.Config = json.RawMessage(`{"type":"object","properties":{"foo":{"type":"string","oneOf":[]}}}`)
+	sk, err := loadKey(e.keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := saveIndex(e.repo, x, sk); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := cmdVerify([]string{"-pub", e.pubPath, idxPath}, &out); err != nil {
+		t.Fatalf("verify failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "warning: woodhouse-sonos 1.0.0: config_schema: /properties/foo/oneOf") {
+		t.Fatalf("no warning: %s", out.String())
+	}
+}
+
 func TestMissingArchRefused(t *testing.T) {
 	e := setup(t)
 	lbl := labelOf(t, testManifest("none"))
