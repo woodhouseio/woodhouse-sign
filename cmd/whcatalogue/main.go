@@ -36,6 +36,9 @@ const usageText = `usage: whcatalogue COMMAND [flags]
       re-sign channels with a fresh expiry (scheduled job)
   revoke  -repo DIR -channel C -image REF@sha256:... -reason TEXT -key KEY [-expires 30d]
       add a digest to the revocation list and sign
+  layers  -repo DIR -channel C -key KEY [-expires 30d]
+      backfill per-platform image layers (digest, size) for versions that
+      lack them, from the registry, then sign; no change means no new serial
   verify  -pub PUB[,PUB2] [-min-serial N] FILE.json
       check FILE.json against FILE.json.sig and print a summary
   show    -repo DIR -channel C
@@ -53,7 +56,7 @@ func main() {
 	}
 	cmds := map[string]func([]string, io.Writer) error{
 		"keygen": cmdKeygen, "add": cmdAdd, "sign": cmdSign, "promote": cmdPromote,
-		"resign": cmdResign, "revoke": cmdRevoke, "verify": cmdVerify, "show": cmdShow,
+		"resign": cmdResign, "layers": cmdLayers, "revoke": cmdRevoke, "verify": cmdVerify, "show": cmdShow,
 	}
 	fn, ok := cmds[os.Args[1]]
 	if !ok {
@@ -162,7 +165,7 @@ func addImage(out io.Writer, repo, channel, image string, allowGrowth bool, keyP
 	if err != nil {
 		return err
 	}
-	v := catalogue.ClientVersion{Version: r.Version, Image: r.Image, Published: clock(), Manifest: *r.Manifest}
+	v := catalogue.ClientVersion{Version: r.Version, Image: r.Image, Published: clock(), Manifest: *r.Manifest, Layers: r.Layers}
 	if err := appendVersion(x, v, allowGrowth, out); err != nil {
 		return err
 	}
@@ -211,6 +214,64 @@ func signChannels(out io.Writer, repo string, channels []string, keyPath, expire
 		}
 		fmt.Fprintf(out, "signed %s serial %d, expires %s\n", c, x.Serial, x.Expires.Format("2006-01-02"))
 	}
+	return nil
+}
+
+func cmdLayers(args []string, out io.Writer) error {
+	fs := newFlags("layers")
+	repo := fs.String("repo", "", "catalogue repo directory")
+	channel := fs.String("channel", "", "channel")
+	keyPath := fs.String("key", "", "private key")
+	expires := fs.String("expires", "30d", "validity from now")
+	fs.Parse(args) //nolint:errcheck
+	if *repo == "" || *channel == "" {
+		return errors.New("layers: -repo and -channel are required")
+	}
+	return backfillLayers(out, *repo, *channel, *keyPath, *expires, registryOpts()...)
+}
+
+// backfillLayers fills Layers on every version lacking it by reading the
+// pinned image index, then signs. Versions that have Layers are untouched.
+// With nothing to fill, nothing is written and the serial stays.
+func backfillLayers(out io.Writer, repo, channel, keyPath, expires string, opts ...remote.Option) error {
+	exp, err := parseExpiry(expires)
+	if err != nil {
+		return err
+	}
+	sk, err := loadKey(keyPath)
+	if err != nil {
+		return err
+	}
+	x, err := loadIndex(repo, channel)
+	if err != nil {
+		return err
+	}
+	n := 0
+	for ci := range x.Clients {
+		c := &x.Clients[ci]
+		for vi := range c.Versions {
+			v := &c.Versions[vi]
+			if len(v.Layers) > 0 {
+				continue
+			}
+			l, err := fetchLayers(v.Image, opts...)
+			if err != nil {
+				return fmt.Errorf("layers: %s %s: %w", c.ID, v.Version, err)
+			}
+			v.Layers = l
+			n++
+			fmt.Fprintf(out, "layers %s %s\n", c.ID, v.Version)
+		}
+	}
+	if n == 0 {
+		fmt.Fprintf(out, "no versions in %s lack layers; nothing changed (serial %d)\n", channel, x.Serial)
+		return nil
+	}
+	touch(x, exp)
+	if err := saveIndex(repo, x, sk); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "filled layers for %d version(s) in %s (serial %d)\n", n, channel, x.Serial)
 	return nil
 }
 

@@ -15,6 +15,7 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
+	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/types"
 
@@ -41,10 +42,18 @@ func labelOf(t *testing.T, m catalogue.ClientManifest) string {
 
 func platformImage(t *testing.T, arch, label string) v1.Image {
 	t.Helper()
-	img, err := mutate.ConfigFile(empty.Image, &v1.ConfigFile{
-		OS: "linux", Architecture: arch,
-		Config: v1.Config{Labels: map[string]string{catalogue.LabelClient: label}},
-	})
+	base, err := random.Image(256, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cf, err := base.ConfigFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cf = cf.DeepCopy()
+	cf.OS, cf.Architecture = "linux", arch
+	cf.Config.Labels = map[string]string{catalogue.LabelClient: label}
+	img, err := mutate.ConfigFile(base, cf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,16 +62,18 @@ func platformImage(t *testing.T, arch, label string) v1.Image {
 
 // push writes a multi-arch index for host/repo:tag; arch -> label (empty
 // label omits the label entirely is not needed here).
-func push(t *testing.T, host, repo, tag string, labels map[string]string) {
+func push(t *testing.T, host, repo, tag string, labels map[string]string) map[string]v1.Image {
 	t.Helper()
 	var idx v1.ImageIndex = mutate.IndexMediaType(empty.Index, types.OCIImageIndex)
+	imgs := map[string]v1.Image{}
 	for _, arch := range []string{"amd64", "arm64", "arm"} {
 		l, ok := labels[arch]
 		if !ok {
 			continue
 		}
+		imgs[arch] = platformImage(t, arch, l)
 		idx = mutate.AppendManifests(idx, mutate.IndexAddendum{
-			Add:        platformImage(t, arch, l),
+			Add:        imgs[arch],
 			Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: "linux", Architecture: arch}},
 		})
 	}
@@ -73,6 +84,29 @@ func push(t *testing.T, host, repo, tag string, labels map[string]string) {
 	if err := remote.WriteIndex(ref, idx); err != nil {
 		t.Fatal(err)
 	}
+	return imgs
+}
+
+// wantLayers is the layer list the catalogue should hold for img.
+func wantLayers(t *testing.T, img v1.Image) []catalogue.ImageLayer {
+	t.Helper()
+	ls, err := imageLayers(img)
+	if err != nil || len(ls) != 3 {
+		t.Fatalf("test image layers: %v %v", ls, err)
+	}
+	return ls
+}
+
+func sameLayers(a, b []catalogue.ImageLayer) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 type env struct {
@@ -302,5 +336,81 @@ func TestParseExpiry(t *testing.T) {
 		if _, err := parseExpiry(bad); err == nil {
 			t.Errorf("%q accepted", bad)
 		}
+	}
+}
+
+func TestAddRecordsLayers(t *testing.T) {
+	e := setup(t)
+	lbl := labelOf(t, testManifest("none"))
+	imgs := push(t, e.host, "example/woodhouse-sonos", "1.0.0", map[string]string{"amd64": lbl, "arm64": lbl, "arm": lbl})
+	if _, err := e.add(t, "beta", "1.0.0", false, e.keyPath); err != nil {
+		t.Fatal(err)
+	}
+	x, err := loadIndex(e.repo, "beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := x.Clients[0].Versions[0]
+	if len(v.Layers) != 2 {
+		t.Fatalf("want 2 platforms, got %v", v.Layers)
+	}
+	for plat, arch := range map[string]string{"linux/amd64": "amd64", "linux/arm64": "arm64"} {
+		if !sameLayers(v.Layers[plat], wantLayers(t, imgs[arch])) {
+			t.Errorf("%s: %+v", plat, v.Layers[plat])
+		}
+		if n, ok := v.PlatformSize(plat); !ok || n <= 0 {
+			t.Errorf("%s size %d %v", plat, n, ok)
+		}
+	}
+	if err := cmdVerify([]string{"-pub", e.pubPath, filepath.Join(e.repo, "channels", "beta", "index.json")}, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLayersBackfill(t *testing.T) {
+	e := setup(t)
+	lbl := labelOf(t, testManifest("none"))
+	imgs := push(t, e.host, "example/woodhouse-sonos", "1.0.0", map[string]string{"amd64": lbl, "arm64": lbl})
+	if _, err := e.add(t, "beta", "1.0.0", false, e.keyPath); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a version added before layers were recorded.
+	x, _ := loadIndex(e.repo, "beta")
+	x.Clients[0].Versions[0].Layers = nil
+	touch(x, time.Hour)
+	if err := saveIndex(e.repo, x, nil); err != nil {
+		t.Fatal(err)
+	}
+	serial := x.Serial
+
+	var out bytes.Buffer
+	if err := backfillLayers(&out, e.repo, "beta", e.keyPath, "30d", e.opts...); err != nil {
+		t.Fatal(err)
+	}
+	x, _ = loadIndex(e.repo, "beta")
+	v := x.Clients[0].Versions[0]
+	if x.Serial != serial+1 || len(v.Layers) != 2 ||
+		!sameLayers(v.Layers["linux/amd64"], wantLayers(t, imgs["amd64"])) ||
+		!sameLayers(v.Layers["linux/arm64"], wantLayers(t, imgs["arm64"])) {
+		t.Fatalf("backfill: serial %d (was %d) layers %+v", x.Serial, serial, v.Layers)
+	}
+	idxPath := filepath.Join(e.repo, "channels", "beta", "index.json")
+	if err := cmdVerify([]string{"-pub", e.pubPath, idxPath}, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second run: nothing to do, serial and files unchanged.
+	before, _ := os.ReadFile(idxPath)
+	out.Reset()
+	if err := backfillLayers(&out, e.repo, "beta", e.keyPath, "30d", e.opts...); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := os.ReadFile(idxPath)
+	if !bytes.Equal(before, after) || !strings.Contains(out.String(), "nothing changed") {
+		t.Fatalf("second run changed the index: %q", out.String())
+	}
+	x, _ = loadIndex(e.repo, "beta")
+	if x.Serial != serial+1 {
+		t.Fatalf("serial bumped: %d", x.Serial)
 	}
 }

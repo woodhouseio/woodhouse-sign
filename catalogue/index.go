@@ -58,6 +58,60 @@ type ClientVersion struct {
 	Image     string         `json:"image"`
 	Published time.Time      `json:"published"`
 	Manifest  ClientManifest `json:"manifest"`
+	// Layers lists the compressed layers of each platform image, keyed by
+	// "os/arch" (e.g. "linux/amd64"), in manifest order. Optional: it lets
+	// core show pull progress against a known total.
+	Layers map[string][]ImageLayer `json:"layers,omitempty"`
+}
+
+// ImageLayer is one compressed layer of a platform image, as pulled.
+type ImageLayer struct {
+	Digest string `json:"digest"` // sha256:<64 hex>
+	Size   int64  `json:"size"`   // bytes
+}
+
+// PlatformSize returns the total compressed size of the layers recorded for
+// platform ("os/arch"), and false if the platform is absent.
+func (v ClientVersion) PlatformSize(platform string) (int64, bool) {
+	ls, ok := v.Layers[platform]
+	if !ok {
+		return 0, false
+	}
+	var n int64
+	for _, l := range ls {
+		n += l.Size
+	}
+	return n, true
+}
+
+var (
+	platformRE    = regexp.MustCompile(`^[a-z0-9]+/[a-z0-9]+$`)
+	layerDigestRE = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+)
+
+func (v ClientVersion) validateLayers() error {
+	for p, ls := range v.Layers {
+		if !platformRE.MatchString(p) {
+			return fmt.Errorf("layers platform %q", p)
+		}
+		if len(ls) == 0 {
+			return fmt.Errorf("layers for %s is empty", p)
+		}
+		seen := map[string]bool{}
+		for _, l := range ls {
+			if !layerDigestRE.MatchString(l.Digest) {
+				return fmt.Errorf("layers %s: digest %q must be sha256:<64 hex>", p, l.Digest)
+			}
+			if l.Size <= 0 {
+				return fmt.Errorf("layers %s: %s has size %d", p, l.Digest, l.Size)
+			}
+			if seen[l.Digest] {
+				return fmt.Errorf("layers %s: duplicate digest %s", p, l.Digest)
+			}
+			seen[l.Digest] = true
+		}
+	}
+	return nil
 }
 
 // Revocation marks an image digest as known-bad.
@@ -116,6 +170,9 @@ func (x *Index) Validate() error {
 				return bad("client %s %s: published is required", c.ID, v.Version)
 			}
 			if err := v.Manifest.Validate(); err != nil {
+				return bad("client %s %s: %v", c.ID, v.Version, err)
+			}
+			if err := v.validateLayers(); err != nil {
 				return bad("client %s %s: %v", c.ID, v.Version, err)
 			}
 			if v.Manifest.ID != c.ID {

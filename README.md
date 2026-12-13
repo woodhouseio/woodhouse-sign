@@ -86,6 +86,7 @@ whcatalogue sign    -repo DIR -channel C -key KEY [-expires 30d]
 whcatalogue promote -repo DIR -from C1 -to C2 -client ID -version V -key KEY [-allow-permission-growth] [-expires 30d]
 whcatalogue resign  -repo DIR -key KEY [-channel all] [-expires 30d]
 whcatalogue revoke  -repo DIR -channel C -image REF@sha256:... -reason TEXT -key KEY [-expires 30d]
+whcatalogue layers  -repo DIR -channel C -key KEY [-expires 30d]
 whcatalogue verify  -pub PUB[,PUB2] [-min-serial N] FILE.json
 whcatalogue show    -repo DIR -channel C
 ```
@@ -97,6 +98,14 @@ checks the tag is the version, refuses an existing version, and refuses
 permission growth over the client's latest version in that channel unless
 `-allow-permission-growth` is given. Without `-key` the index is written
 unsigned (any old `.sig` is removed); `sign` or `add -key` signs it.
+
+`add` also records each version's compressed image layers (digest and size,
+manifest order) per platform under `layers`, so core can show pull progress
+against a known total and count layers the engine already has. `layers`
+backfills versions that lack them: it fetches each pinned index digest, fills
+`layers` for linux/amd64 and linux/arm64, leaves versions that already have
+layers alone, then signs. If nothing needs filling it says so and does not bump
+the serial.
 
 ## Release flow (plan section 6.1)
 

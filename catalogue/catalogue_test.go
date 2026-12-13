@@ -117,19 +117,46 @@ func TestSignRefusesInvalid(t *testing.T) {
 
 func TestIndexValidation(t *testing.T) {
 	cases := map[string]func(x *Index){
-		"schema":            func(x *Index) { x.Schema = 2 },
-		"channel":           func(x *Index) { x.Channel = "Beta/../x" },
-		"expires<=issued":   func(x *Index) { x.Expires = x.Issued },
-		"no expires":        func(x *Index) { x.Expires = time.Time{} },
-		"dup client":        func(x *Index) { x.Clients = append(x.Clients, x.Clients[0]) },
-		"dup version":       func(x *Index) { x.Clients[0].Versions = append(x.Clients[0].Versions, x.Clients[0].Versions[0]) },
-		"bad semver":        func(x *Index) { x.Clients[0].Versions[0].Version = "1.2" },
-		"short digest":      func(x *Index) { x.Clients[0].Versions[0].Image = "ghcr.io/example/x@sha256:abc" },
-		"upper digest":      func(x *Index) { x.Clients[0].Versions[0].Image = strings.ToUpper(digestA) },
-		"id mismatch":       func(x *Index) { x.Clients[0].Versions[0].Manifest.ID = "woodhouse-other" },
-		"bad manifest":      func(x *Index) { x.Clients[0].Versions[0].Manifest.Kind = "widget" },
-		"no versions":       func(x *Index) { x.Clients[0].Versions = nil },
-		"no published":      func(x *Index) { x.Clients[0].Versions[0].Published = time.Time{} },
+		"schema":          func(x *Index) { x.Schema = 2 },
+		"channel":         func(x *Index) { x.Channel = "Beta/../x" },
+		"expires<=issued": func(x *Index) { x.Expires = x.Issued },
+		"no expires":      func(x *Index) { x.Expires = time.Time{} },
+		"dup client":      func(x *Index) { x.Clients = append(x.Clients, x.Clients[0]) },
+		"dup version":     func(x *Index) { x.Clients[0].Versions = append(x.Clients[0].Versions, x.Clients[0].Versions[0]) },
+		"bad semver":      func(x *Index) { x.Clients[0].Versions[0].Version = "1.2" },
+		"short digest":    func(x *Index) { x.Clients[0].Versions[0].Image = "ghcr.io/example/x@sha256:abc" },
+		"upper digest":    func(x *Index) { x.Clients[0].Versions[0].Image = strings.ToUpper(digestA) },
+		"id mismatch":     func(x *Index) { x.Clients[0].Versions[0].Manifest.ID = "woodhouse-other" },
+		"bad manifest":    func(x *Index) { x.Clients[0].Versions[0].Manifest.Kind = "widget" },
+		"no versions":     func(x *Index) { x.Clients[0].Versions = nil },
+		"no published":    func(x *Index) { x.Clients[0].Versions[0].Published = time.Time{} },
+		"layers bad platform": func(x *Index) {
+			x.Clients[0].Versions[0].Layers = map[string][]ImageLayer{"Linux/amd64": {testLayer('a', 1)}}
+		},
+		"layers no slash": func(x *Index) {
+			x.Clients[0].Versions[0].Layers = map[string][]ImageLayer{"linux": {testLayer('a', 1)}}
+		},
+		"layers empty list": func(x *Index) { x.Clients[0].Versions[0].Layers = map[string][]ImageLayer{"linux/amd64": {}} },
+		"layers short digest": func(x *Index) {
+			x.Clients[0].Versions[0].Layers = map[string][]ImageLayer{"linux/amd64": {{Digest: "sha256:abc", Size: 1}}}
+		},
+		"layers upper digest": func(x *Index) {
+			l := testLayer('a', 1)
+			l.Digest = "sha256:" + strings.Repeat("A", 64)
+			x.Clients[0].Versions[0].Layers = map[string][]ImageLayer{"linux/amd64": {l}}
+		},
+		"layers no prefix": func(x *Index) {
+			x.Clients[0].Versions[0].Layers = map[string][]ImageLayer{"linux/amd64": {{Digest: strings.Repeat("a", 64), Size: 1}}}
+		},
+		"layers zero size": func(x *Index) {
+			x.Clients[0].Versions[0].Layers = map[string][]ImageLayer{"linux/amd64": {testLayer('a', 0)}}
+		},
+		"layers neg size": func(x *Index) {
+			x.Clients[0].Versions[0].Layers = map[string][]ImageLayer{"linux/amd64": {testLayer('a', -5)}}
+		},
+		"layers dup digest": func(x *Index) {
+			x.Clients[0].Versions[0].Layers = map[string][]ImageLayer{"linux/amd64": {testLayer('a', 1), testLayer('a', 2)}}
+		},
 		"revoked tag":       func(x *Index) { x.Revoked = []Revocation{{Image: "ghcr.io/example/x:1"}} },
 		"revoked duplicate": func(x *Index) { x.Revoked = []Revocation{{Image: digestA}, {Image: digestA}} },
 	}
@@ -286,5 +313,72 @@ func TestConstraint(t *testing.T) {
 		if _, err := ParseConstraint(bad); err == nil {
 			t.Errorf("%q accepted", bad)
 		}
+	}
+}
+
+func testLayer(c byte, size int64) ImageLayer {
+	return ImageLayer{Digest: "sha256:" + strings.Repeat(string(c), 64), Size: size}
+}
+
+func layeredIndex() *Index {
+	x := index()
+	x.Clients[0].Versions[0].Layers = map[string][]ImageLayer{
+		"linux/amd64": {testLayer('1', 100), testLayer('2', 250)},
+		"linux/arm64": {testLayer('3', 400), testLayer('2', 250)},
+	}
+	return x
+}
+
+func TestLayersRoundTrip(t *testing.T) {
+	sk, pk := keypair(t)
+	body, sig, err := SignIndex(sk, layeredIndex())
+	if err != nil {
+		t.Fatal(err)
+	}
+	x, err := VerifyIndex([]*sign.PublicKey{pk}, body, sig, "", t0.Add(time.Hour), 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := x.Clients[0].Versions[0].Layers
+	want := layeredIndex().Clients[0].Versions[0].Layers
+	if len(got) != 2 || len(got["linux/amd64"]) != 2 || got["linux/amd64"][0] != want["linux/amd64"][0] ||
+		got["linux/arm64"][0] != want["linux/arm64"][0] || got["linux/arm64"][1] != want["linux/arm64"][1] {
+		t.Fatalf("layers lost: %+v", got)
+	}
+	if !strings.Contains(string(body), `"layers"`) {
+		t.Fatal("layers not encoded")
+	}
+}
+
+func TestIndexWithoutLayersStaysValid(t *testing.T) {
+	body, err := index().Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), "layers") {
+		t.Fatal("absent layers must be omitted")
+	}
+	x, err := DecodeIndex(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if x.Clients[0].Versions[0].Layers != nil {
+		t.Fatal("layers appeared")
+	}
+}
+
+func TestPlatformSize(t *testing.T) {
+	v := layeredIndex().Clients[0].Versions[0]
+	if n, ok := v.PlatformSize("linux/amd64"); !ok || n != 350 {
+		t.Fatalf("amd64: %d %v", n, ok)
+	}
+	if n, ok := v.PlatformSize("linux/arm64"); !ok || n != 650 {
+		t.Fatalf("arm64: %d %v", n, ok)
+	}
+	if _, ok := v.PlatformSize("linux/arm"); ok {
+		t.Fatal("absent platform reported present")
+	}
+	if _, ok := index().Clients[0].Versions[0].PlatformSize("linux/amd64"); ok {
+		t.Fatal("no layers reported present")
 	}
 }
