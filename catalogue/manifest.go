@@ -29,6 +29,9 @@ const (
 
 	DeviceSerial = "serial"
 	DeviceUSB    = "usb"
+
+	ProtocolUDP = "udp"
+	ProtocolTCP = "tcp"
 )
 
 // ClientManifest is woodhouse-client.json, kept in each client repo and baked
@@ -49,7 +52,20 @@ type ClientManifest struct {
 type Permissions struct {
 	Network string   `json:"network"`
 	Devices []Device `json:"devices"`
+	// Ports are inbound ports opened on the local network. Only with
+	// network host. Granting the network permission grants them.
+	Ports []Port `json:"ports,omitempty"`
 }
+
+// Port is an inbound port a client needs open on the local network.
+type Port struct {
+	Protocol    string `json:"protocol"` // "udp" or "tcp"
+	Port        int    `json:"port"`     // 1-65535
+	Description string `json:"description"`
+}
+
+// Key identifies the port across clients, e.g. "udp/9761".
+func (p Port) Key() string { return fmt.Sprintf("%s/%d", p.Protocol, p.Port) }
 
 // Device is a host device a client needs passed through.
 type Device struct {
@@ -109,6 +125,25 @@ func (p *Permissions) validate(what string) error {
 			return fmt.Errorf("%s: %s device needs a description", what, d.Kind)
 		}
 	}
+	if len(p.Ports) > 0 && p.Network != NetworkHost {
+		return fmt.Errorf("%s: ports need network host, not %q", what, p.Network)
+	}
+	seen := map[string]bool{}
+	for _, port := range p.Ports {
+		if port.Protocol != ProtocolUDP && port.Protocol != ProtocolTCP {
+			return fmt.Errorf("%s: port protocol %q must be udp or tcp", what, port.Protocol)
+		}
+		if port.Port < 1 || port.Port > 65535 {
+			return fmt.Errorf("%s: port %d must be 1-65535", what, port.Port)
+		}
+		if strings.TrimSpace(port.Description) == "" {
+			return fmt.Errorf("%s: %s port needs a description", what, port.Key())
+		}
+		if seen[port.Key()] {
+			return fmt.Errorf("%s: port %s declared twice", what, port.Key())
+		}
+		seen[port.Key()] = true
+	}
 	return nil
 }
 
@@ -147,6 +182,9 @@ func (m *ClientManifest) Validate() error {
 		}
 		if err := c.Permissions.validate(what); err != nil {
 			return err
+		}
+		if len(c.Permissions.Ports) > 0 {
+			return fmt.Errorf("%s: ports are not supported on companions", what)
 		}
 		if err := validSchema(c.Config); err != nil {
 			return fmt.Errorf("%s: %w", what, err)
@@ -211,6 +249,16 @@ func growth(what string, old, new Permissions) []string {
 	for _, d := range old.Devices {
 		have[d.Kind] = true
 	}
+	haveP := map[string]bool{}
+	for _, p := range old.Ports {
+		haveP[p.Key()] = true
+	}
+	for _, p := range new.Ports {
+		if !haveP[p.Key()] {
+			haveP[p.Key()] = true
+			out = append(out, fmt.Sprintf("%snew port %s (%s)", what, p.Key(), p.Description))
+		}
+	}
 	added := map[string]bool{}
 	for _, d := range new.Devices {
 		if !have[d.Kind] && !added[d.Kind] {
@@ -222,7 +270,7 @@ func growth(what string, old, new Permissions) []string {
 }
 
 // PermissionGrowth lists, in human-readable form, every way next asks for
-// more than old: a wider network, a device kind old lacked, a new companion
+// more than old: a wider network, a device kind or port old lacked, a new companion
 // or wider permissions on an existing one. Empty means no growth.
 func PermissionGrowth(old, next ClientManifest) []string {
 	out := growth("", old.Permissions, next.Permissions)

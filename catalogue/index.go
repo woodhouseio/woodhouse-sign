@@ -180,6 +180,9 @@ func (x *Index) Validate() error {
 			}
 		}
 	}
+	if err := x.checkPortClashes(); err != nil {
+		return bad("%v", err)
+	}
 	seen := map[string]bool{}
 	for _, r := range x.Revoked {
 		if !ValidDigestRef(r.Image) {
@@ -189,6 +192,39 @@ func (x *Index) Validate() error {
 			return bad("revoked image %s listed twice", r.Image)
 		}
 		seen[r.Image] = true
+	}
+	return nil
+}
+
+// checkPortClashes fails if two clients declare the same protocol and port.
+// Each client counts by its newest version that is not revoked; older
+// versions do not hold ports.
+func (x *Index) checkPortClashes() error {
+	holder := map[string]string{}
+	for _, c := range x.Clients {
+		var newest *ClientVersion
+		for i := range c.Versions {
+			v := &c.Versions[i]
+			if x.IsRevoked(v.Image) {
+				continue
+			}
+			if newest == nil {
+				newest = v
+				continue
+			}
+			if cmp, err := CompareVersions(v.Version, newest.Version); err == nil && cmp > 0 {
+				newest = v
+			}
+		}
+		if newest == nil {
+			continue
+		}
+		for _, p := range newest.Manifest.Permissions.Ports {
+			if other, ok := holder[p.Key()]; ok && other != c.ID {
+				return fmt.Errorf("clients %s and %s both declare port %s", other, c.ID, p.Key())
+			}
+			holder[p.Key()] = c.ID
+		}
 	}
 	return nil
 }

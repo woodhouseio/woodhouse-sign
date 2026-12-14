@@ -129,7 +129,14 @@ func TestIndexValidation(t *testing.T) {
 		"id mismatch":     func(x *Index) { x.Clients[0].Versions[0].Manifest.ID = "woodhouse-other" },
 		"bad manifest":    func(x *Index) { x.Clients[0].Versions[0].Manifest.Kind = "widget" },
 		"no versions":     func(x *Index) { x.Clients[0].Versions = nil },
-		"no published":    func(x *Index) { x.Clients[0].Versions[0].Published = time.Time{} },
+		"port clash": func(x *Index) {
+			x.Clients[0].Versions[0].Manifest.Permissions.Ports = []Port{{Protocol: "udp", Port: 9761, Description: "a"}}
+			o := Client{ID: "woodhouse-other", Versions: []ClientVersion{{Version: "1.0.0", Image: digestB, Published: t0, Manifest: manifest()}}}
+			o.Versions[0].Manifest.ID = "woodhouse-other"
+			o.Versions[0].Manifest.Permissions.Ports = []Port{{Protocol: "udp", Port: 9761, Description: "b"}}
+			x.Clients = append(x.Clients, o)
+		},
+		"no published": func(x *Index) { x.Clients[0].Versions[0].Published = time.Time{} },
 		"layers bad platform": func(x *Index) {
 			x.Clients[0].Versions[0].Layers = map[string][]ImageLayer{"Linux/amd64": {testLayer('a', 1)}}
 		},
@@ -174,17 +181,32 @@ func TestIndexValidation(t *testing.T) {
 
 func TestManifestValidation(t *testing.T) {
 	cases := map[string]func(m *ClientManifest){
-		"upper id":     func(m *ClientManifest) { m.ID = "Sonos" },
-		"underscore":   func(m *ClientManifest) { m.ID = "a_b" },
-		"no name":      func(m *ClientManifest) { m.Name = "" },
-		"kind":         func(m *ClientManifest) { m.Kind = "x" },
-		"core_api":     func(m *ClientManifest) { m.CoreAPI = "^2" },
-		"network":      func(m *ClientManifest) { m.Permissions.Network = "all" },
-		"device kind":  func(m *ClientManifest) { m.Permissions.Devices = []Device{{Kind: "gpio", Description: "x"}} },
-		"device desc":  func(m *ClientManifest) { m.Permissions.Devices = []Device{{Kind: "usb"}} },
-		"schema array": func(m *ClientManifest) { m.Config = json.RawMessage(`[]`) },
-		"schema empty": func(m *ClientManifest) { m.Config = nil },
-		"usb":          func(m *ClientManifest) { m.Discover.USB = []string{"1D6B:0002"} },
+		"upper id":      func(m *ClientManifest) { m.ID = "Sonos" },
+		"underscore":    func(m *ClientManifest) { m.ID = "a_b" },
+		"no name":       func(m *ClientManifest) { m.Name = "" },
+		"kind":          func(m *ClientManifest) { m.Kind = "x" },
+		"core_api":      func(m *ClientManifest) { m.CoreAPI = "^2" },
+		"network":       func(m *ClientManifest) { m.Permissions.Network = "all" },
+		"device kind":   func(m *ClientManifest) { m.Permissions.Devices = []Device{{Kind: "gpio", Description: "x"}} },
+		"device desc":   func(m *ClientManifest) { m.Permissions.Devices = []Device{{Kind: "usb"}} },
+		"schema array":  func(m *ClientManifest) { m.Config = json.RawMessage(`[]`) },
+		"schema empty":  func(m *ClientManifest) { m.Config = nil },
+		"port udp-less": func(m *ClientManifest) { m.Permissions.Ports = []Port{{Protocol: "sctp", Port: 1, Description: "x"}} },
+		"port zero":     func(m *ClientManifest) { m.Permissions.Ports = []Port{{Protocol: "udp", Port: 0, Description: "x"}} },
+		"port high": func(m *ClientManifest) {
+			m.Permissions.Ports = []Port{{Protocol: "tcp", Port: 65536, Description: "x"}}
+		},
+		"port no desc": func(m *ClientManifest) { m.Permissions.Ports = []Port{{Protocol: "udp", Port: 9761, Description: " "}} },
+		"port dup": func(m *ClientManifest) {
+			m.Permissions.Ports = []Port{{Protocol: "udp", Port: 9761, Description: "a"}, {Protocol: "udp", Port: 9761, Description: "b"}}
+		},
+		"port outbound": func(m *ClientManifest) {
+			m.Permissions = Permissions{Network: NetworkOutbound, Ports: []Port{{Protocol: "udp", Port: 9761, Description: "x"}}}
+		},
+		"companion port": func(m *ClientManifest) {
+			m.Companions = []Companion{{ID: "z2m", Image: digestB, Permissions: Permissions{Network: NetworkHost, Ports: []Port{{Protocol: "udp", Port: 5, Description: "x"}}}, Config: json.RawMessage(`{}`)}}
+		},
+		"usb": func(m *ClientManifest) { m.Discover.USB = []string{"1D6B:0002"} },
 		"companion tag": func(m *ClientManifest) {
 			m.Companions = []Companion{{ID: "z2m", Image: "docker.io/x/y:1", Permissions: Permissions{Network: "none"}, Config: json.RawMessage(`{}`)}}
 		},
@@ -201,6 +223,53 @@ func TestManifestValidation(t *testing.T) {
 	m.Discover.USB = []string{"1d6b:0002"}
 	m.Companions = []Companion{{ID: "z2m", Image: digestB, Permissions: Permissions{Network: "outbound"}, Config: json.RawMessage(`{}`)}}
 	if err := m.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPortsValid(t *testing.T) {
+	m := manifest()
+	m.Permissions.Ports = []Port{{Protocol: "udp", Port: 9761, Description: "Replies"}, {Protocol: "tcp", Port: 9761, Description: "Same number, other protocol"}}
+	if err := m.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	lbl, err := m.Label()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ParseClientManifest(lbl)
+	if err != nil || len(got.Permissions.Ports) != 2 {
+		t.Fatalf("round trip: %v %v", got, err)
+	}
+	// A manifest without ports encodes without the field, so existing
+	// labels and catalogues stay byte-identical.
+	pm := manifest()
+	plain, _ := pm.Label()
+	if strings.Contains(string(plain), "ports") {
+		t.Fatalf("empty ports encoded: %s", plain)
+	}
+}
+
+func TestPortClashIgnoresOldAndRevokedVersions(t *testing.T) {
+	x := index()
+	x.Clients[0].Versions[0].Manifest.Permissions.Ports = []Port{{Protocol: "udp", Port: 9761, Description: "a"}}
+	o := manifest()
+	o.ID = "woodhouse-other"
+	o.Permissions.Ports = []Port{{Protocol: "udp", Port: 9761, Description: "b"}}
+	other := Client{ID: "woodhouse-other", Versions: []ClientVersion{{Version: "1.0.0", Image: digestB, Published: t0, Manifest: o}}}
+	x.Clients = append(x.Clients, other)
+	if err := x.Validate(); err == nil || !strings.Contains(err.Error(), "udp/9761") {
+		t.Fatalf("clash not reported: %v", err)
+	}
+	// The first client drops the port in a newer version: no clash.
+	newer := ClientVersion{Version: "1.3.0", Image: digestB, Published: t0, Manifest: manifest()}
+	x.Clients[0].Versions = append(x.Clients[0].Versions, newer)
+	if err := x.Validate(); err != nil {
+		t.Fatalf("old version still holds the port: %v", err)
+	}
+	// Different protocol is no clash.
+	x.Clients[0].Versions[0].Manifest.Permissions.Ports = []Port{{Protocol: "tcp", Port: 9761, Description: "a"}}
+	if err := x.Validate(); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -255,6 +324,11 @@ func TestPermissionGrowth(t *testing.T) {
 	n.Companions = []Companion{c2}
 	if g := PermissionGrowth(withComp, n); len(g) != 2 {
 		t.Fatalf("companion growth: %v", g)
+	}
+	if g := grow(func(m *ClientManifest) {
+		m.Permissions = Permissions{Network: NetworkOutbound, Ports: []Port{{Protocol: "udp", Port: 9761, Description: "r"}}}
+	}); len(g) != 1 || !strings.Contains(g[0], "new port udp/9761") {
+		t.Fatalf("port: %v", g)
 	}
 	// Dropping a companion or a device is not growth.
 	if g := PermissionGrowth(withComp, base); len(g) != 0 {
